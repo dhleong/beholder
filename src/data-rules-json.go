@@ -1,11 +1,10 @@
 package beholder
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
+	"io"
 	"regexp"
 	"strings"
 
@@ -45,32 +44,11 @@ func NewJSONRulesSource() (DataSource, error) {
 	return &networkDataSource{
 		URL:       srdURL,
 		localPath: localPath,
-		delegate: &jsonRulesSource{
-			localPath: localPath,
-		},
+		parse:     parseRulesJSON,
 	}, nil
 }
 
-type jsonRulesSource struct {
-	localPath string
-}
-
-func (d *jsonRulesSource) GetEntities() ([]Entity, error) {
-	f, err := os.Open(d.localPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	entities, err := parseRulesJSON(bufio.NewReader(f))
-	if err != nil {
-		return nil, fmt.Errorf("Failed to parse JSON Rules at %s: %w", d.localPath, err)
-	}
-
-	return entities, nil
-}
-
-func parseRulesJSON(reader *bufio.Reader) ([]Entity, error) {
+func parseRulesJSON(reader io.Reader) ([]Entity, error) {
 	// NOTE we parse everything by hand because the format is wacky
 	// and assumes json maps are ordered (they are not)
 
@@ -124,9 +102,7 @@ func readRuleSection(decoder *json.Decoder, header string) (*ruleParts, error) {
 	// this should perhaps be refactored into its own function:
 	for {
 		tok, err := decoder.Token()
-		if tok == nil {
-			return part, nil
-		} else if err != nil {
+		if err != nil {
 			return nil, err
 		}
 
@@ -169,9 +145,7 @@ func readContent(decoder *json.Decoder, part *ruleParts, initialNest int) error 
 
 	for {
 		tok, err := decoder.Token()
-		if tok == nil {
-			break
-		} else if err != nil {
+		if err != nil {
 			return err
 		}
 
@@ -214,8 +188,6 @@ func readContent(decoder *json.Decoder, part *ruleParts, initialNest int) error 
 			}
 		}
 	}
-
-	return nil
 }
 
 func readTable(decoder *json.Decoder, part *ruleParts) error {

@@ -2,6 +2,7 @@ package beholder
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,9 +56,7 @@ func newNetworkDataSource(url, localName string) *networkDataSource {
 	return &networkDataSource{
 		URL:       url,
 		localPath: localPath,
-		delegate: &diskDataSource{
-			localPath: localPath,
-		},
+		parse:     ParseXML,
 	}
 }
 
@@ -78,62 +77,71 @@ type networkDataSource struct {
 	URL       string
 	localPath string
 
-	delegate DataSource
+	parse func(io.Reader) ([]Entity, error)
 }
 
 func (d *networkDataSource) GetEntities() ([]Entity, error) {
-
-	// do we need to fetch?
-	if _, err := os.Stat(d.localPath); err != nil {
-		if !os.IsNotExist(err) {
-			// some unexpected issue; report it:
-			return nil, err
-		}
-
-		// yes, let's fetch
-		dir := filepath.Dir(d.localPath)
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return nil, err
-		}
-
-		// create the local file
-		out, err := os.Create(d.localPath)
-		if err != nil {
-			return nil, err
-		}
-		defer out.Close()
-
-		// request the remote file
-		resp, err := http.Get(d.URL)
-		if err != nil {
-			return nil, fmt.Errorf("Failed to fetch network data source (%s): %w", d.URL, err)
-		}
-		defer resp.Body.Close()
-
-		// write the response body
-		_, err = io.Copy(out, resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("Failed to save network data source (%s) to local cache (%s): %w", d.URL, d.localPath, err)
-		}
-	}
-
-	return d.delegate.GetEntities()
-}
-
-type diskDataSource struct {
-	localPath string
-}
-
-func (d *diskDataSource) GetEntities() ([]Entity, error) {
 	f, err := os.Open(d.localPath)
+	if os.IsNotExist(err) {
+		return d.download()
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 
-	entities, err := ParseXML(bufio.NewReader(f))
+	entities, err := d.parse(bufio.NewReader(f))
+	f.Close()
+	if err == nil {
+		return entities, nil
+	}
+
+	// Older versions could leave an incomplete file behind. Try once
+	// to replace it, keeping the original if the refresh fails.
+	entities, refreshErr := d.download()
+	if refreshErr != nil {
+		return nil, errors.Join(fmt.Errorf("failed to parse cached data source (%s): %w", d.localPath, err), refreshErr)
+	}
+	return entities, nil
+}
+
+func (d *networkDataSource) download() ([]Entity, error) {
+	resp, err := http.Get(d.URL)
 	if err != nil {
-		return nil, fmt.Errorf("Failed to parse data source (%s): %w", d.localPath, err)
+		return nil, fmt.Errorf("failed to fetch network data source (%s): %w", d.URL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("failed to fetch network data source (%s): %s", d.URL, resp.Status)
+	}
+
+	dir := filepath.Dir(d.localPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+	out, err := os.CreateTemp(dir, ".beholder-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(out.Name())
+
+	// Only publish a complete, parseable response. Close before renaming
+	// so the cache can also be replaced on Windows.
+	_, copyErr := io.Copy(out, resp.Body)
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return nil, fmt.Errorf("failed to save network data source (%s) to local cache (%s): %w", d.URL, d.localPath, err)
+	}
+	f, err := os.Open(out.Name())
+	if err != nil {
+		return nil, err
+	}
+	entities, err := d.parse(bufio.NewReader(f))
+	f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse network data source (%s): %w", d.URL, err)
+	}
+	if err := os.Rename(out.Name(), d.localPath); err != nil {
+		return nil, err
 	}
 	return entities, nil
 }
